@@ -246,6 +246,31 @@ def end_punct(d):
     return d if not d or d[-1] in ".!?…\"')”’" else d + "."
 
 
+_SE_IN = re.compile(r"\bS(\d{1,2})\s*:?\s*E(\d{1,4})\b", re.I)
+_RATING_TAG = re.compile(r"\s*\((?:TV|NR|PG|G|R|NC)-?[A-Z0-9]*\)\s*$")
+_EP_PREFIX = re.compile(r"^T?Episode\s*\d+\s*[-–:]\s*", re.I)
+
+
+def split_title(t):
+    """Season/episode written inside a title -> (show, season, episode, rest).
+    'Fridays - S1:E3 - The Clash'              -> Fridays, 1, 3, The Clash
+    'Guns & Gear - Flash and Bang - S15E1'      -> Guns & Gear, 15, 1, Flash and Bang
+    'Wanted Dead or Alive S1E22 ,Competition'  -> Wanted Dead or Alive, 1, 22, Competition
+    'S1E5 Capture & Conquer'                   -> Capture & Conquer, 1, 5, ''"""
+    m = _SE_IN.search(t)
+    if not m:
+        return t, None, None, ""
+    before = t[:m.start()].strip(" -–:,")
+    after = _RATING_TAG.sub("", t[m.end():]).strip(" -–:,")
+    after = _EP_PREFIX.sub("", after)
+    if not before:                                             # 'S1E5 Capture & Conquer'
+        before, after = after, ""
+    parts = [x.strip() for x in re.split(r"\s+[-–]\s+", before) if x.strip()]
+    show, rest = parts[0], parts[1:]                           # 'Guns & Gear - Flash and Bang'
+    rest += [x.strip() for x in re.split(r"\s+[-–]\s+", after) if x.strip()]
+    return show, int(m.group(1)), int(m.group(2)), ": ".join(rest)
+
+
 def programme(cid, p, cat):
     try:
         a, b = int(float(p.get("starts_at"))), int(float(p.get("ends_at")))
@@ -253,13 +278,18 @@ def programme(cid, p, cat):
         return None
     if b <= a:
         return None
-    title = unshout(tidy(p.get("program_title"))) or "Unknown"
+    raw_title, ts, te, tsub = split_title(tidy(p.get("program_title")))
+    title = unshout(raw_title) or "Unknown"
     el = ET.Element("programme", {"start": xt(a), "stop": xt(b), "channel": cid})
     ET.SubElement(el, "title", {"lang": "en"}).text = title
     s, e = p.get("season"), p.get("episode")
-    s = s if isinstance(s, int) and s >= 0 else None
+    # Local Now uses season 0 for "no season": its episode number is then just a running
+    # count (Reuters 60 "S00 E02", TMZ "S00 E79"), so S/E is only shown with a real season.
+    s = s if isinstance(s, int) and s > 0 else None
     e = e if isinstance(e, int) and e > 0 else None
-    sub = unshout(tidy(p.get("episode_title")))
+    if ts and te:                                              # S/E written in the title wins
+        s, e = ts, te
+    sub = unshout(tidy(p.get("episode_title"))) or unshout(tsub)
     if sub and (sub.lower() == title.lower() or (e and _EP_ONLY.match(sub))):
         sub = ""
     if isinstance(p.get("part"), int) and p["part"] > 0:
@@ -271,11 +301,23 @@ def programme(cid, p, cat):
         ET.SubElement(el, "desc", {"lang": "en"}).text = desc
     if cat:
         ET.SubElement(el, "category", {"lang": "en"}).text = cat
-    if s is not None and e:
-        if s > 0:                                              # no xmltv_ns for season 0
-            ET.SubElement(el, "episode-num", {"system": "xmltv_ns"}).text = f"{s - 1}.{e - 1}."
+    if s and e:
+        ET.SubElement(el, "episode-num", {"system": "xmltv_ns"}).text = f"{s - 1}.{e - 1}."
         ET.SubElement(el, "episode-num", {"system": "onscreen"}).text = f"S{s:02d} E{e:02d}"
     return el
+
+
+def restyle(p):
+    """Bring programmes kept from earlier runs up to today's rules."""
+    for en in p.findall("episode-num"):
+        if en.get("system") == "onscreen" and (en.text or "").startswith("S00"):
+            for x in p.findall("episode-num"):
+                p.remove(x)
+            break
+    for c in p.findall("category"):
+        if c.text in NEWS_GROUPS:
+            c.text = "News"
+    return p
 
 
 def previous_guide():
@@ -332,7 +374,7 @@ def build_epg(channels, guide):
     n = 0
     for cid in channels:
         for p in guide.get(cid, []):
-            out.append(ET.tostring(p, encoding="unicode").strip()); n += 1
+            out.append(ET.tostring(restyle(p), encoding="unicode").strip()); n += 1
     out.append("</tv>")
     return "\n".join(out) + "\n", n
 
