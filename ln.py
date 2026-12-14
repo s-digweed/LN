@@ -33,6 +33,19 @@ API_DEFAULT = "https://data-store-trans-cdn.api.cms.amdvids.com"
 APSATTV_M3U = "https://www.apsattv.com/localnow.m3u"
 EPG_RAW_URL = "https://raw.githubusercontent.com/s-digweed/LN/main/ln_epg.xml.gz"
 M3U_FILE, EPG_FILE, LINKS_FILE = "ln.m3u", "ln_epg.xml.gz", "ln_links.json"
+MARKETS_FILE = "ln_markets.json"        # other markets that add local stations (found once a day)
+CITY_SEARCH = "https://prod.localnowapi.com/gis/api/v2/City/Search"
+DISCOVER_HOUR_UTC = 3                   # the run in this hour looks for new markets
+# Big US markets to try besides New York: (city, state, Nielsen DMA code)
+MARKETS = [("Los Angeles", "ca", 803), ("Chicago", "il", 602), ("Philadelphia", "pa", 504),
+           ("Dallas", "tx", 623), ("Houston", "tx", 618), ("Atlanta", "ga", 524), ("Washington", "dc", 511),
+           ("Boston", "ma", 506), ("San Francisco", "ca", 807), ("Phoenix", "az", 753), ("Seattle", "wa", 819),
+           ("Tampa", "fl", 539), ("Detroit", "mi", 505), ("Minneapolis", "mn", 613), ("Miami", "fl", 528),
+           ("Denver", "co", 751), ("Orlando", "fl", 534), ("Cleveland", "oh", 510), ("Sacramento", "ca", 862),
+           ("Charlotte", "nc", 517), ("Portland", "or", 820), ("St. Louis", "mo", 609), ("Pittsburgh", "pa", 508),
+           ("Raleigh", "nc", 560), ("Baltimore", "md", 512), ("Nashville", "tn", 659), ("Indianapolis", "in", 527),
+           ("San Diego", "ca", 825), ("Salt Lake City", "ut", 770), ("San Antonio", "tx", 641),
+           ("Kansas City", "mo", 616), ("Columbus", "oh", 535), ("Las Vegas", "nv", 839)]
 DEFAULT_DMA, DEFAULT_MARKET = "501", "nyNewYorkCity"     # New York, if the home page names none
 KEEP_PAST_H = 6                 # finished programmes kept this long (catch-up / "what was on")
 GAP_CLOSE_S = 5 * 60            # gaps up to 5 min between programmes are closed
@@ -41,6 +54,7 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36")
 PROMO_GENRES = {"recommended", "new on local now", "featured", "popular", "trending"}
 CITY_GROUP = "More Cities"
+NEWS_GROUPS = {"More Cities", "My City"}   # their programmes get the guide category "News"
 
 S = requests.Session()
 S.headers.update({"User-Agent": UA, "Origin": "https://localnow.com", "Referer": HOME,
@@ -66,6 +80,9 @@ def get(url, tries=3, **kw):
 # ---------------------------------------------------------------------------
 # Session: token, API host and market from the home page
 # ---------------------------------------------------------------------------
+
+RC = {}
+
 
 def open_session():
     api, dma, market = API_DEFAULT, DEFAULT_DMA, DEFAULT_MARKET
@@ -101,6 +118,10 @@ def open_session():
             market = v.get("market") or v.get("name") or market
         except (ValueError, AttributeError):
             pass
+    for k, v in rc.items():                                    # key for Local Now's city search
+        if isinstance(v, str) and "KEY" in k.upper() and "TOKEN" not in k.upper() and len(v) > 10:
+            RC["city_key"] = v
+            break
     print(f"Session: token {'yes' if tok else 'no'}, market {market} (DMA {dma})")
     return api, dma, market
 
@@ -193,6 +214,10 @@ def ts_of(s):
 _EP_ONLY = re.compile(r"^\s*(episode|ep\.?)\s*\d+\s*$", re.I)
 _ACRONYMS = {"USA", "NBA", "UFC", "WWE", "CNN", "ABC", "FOX", "NHL", "MLB", "PBS", "UK", "US", "LA", "NY",
              "DIY", "HGTV", "ESPN", "NCAA", "AEW", "PGA", "MMA", "II", "III", "IV", "OK"}
+_KW_WORDS = set("""WAKE WITH KIDS KEEP WEEK WILD WEST WHAT WHEN WILL KING KNOW WORK WINS WINE WISH WORD WALK WANT
+WARS WAYS WEAR WELL WERE WIDE WIFE WIND WISE WOLF WOOD KILL KISS KNEW KICK KIND WAIT WALL WARM WASH WAVE WHO WHY WAY
+WAR WIN WON WOW KEY KID WAS WHOM WHOS WHEW WEB WED WET WRAP WIRE KNOT KNIT KITE KILN WAGE WAKES WALKS WEEKS KINGS
+KIDS WOKE WORE WORN WRIT WREN WHIM WHIP WHAM WARD WART WILT KALE KARMA KEEN KEPT KERN KIRK""".split())
 _SMALL = {"a", "an", "and", "as", "at", "but", "by", "for", "in", "nor", "of", "on", "or", "the", "to", "vs", "with"}
 
 
@@ -208,8 +233,9 @@ def unshout(t):
         return t
     def word(i, w):
         core = re.sub(r"[^A-Za-z]", "", w)
-        if core in _ACRONYMS or (2 <= len(core) <= 4 and not re.search(r"[AEIOUY]", core)):
-            return w                                           # NFL, CBS, TV, ESPN...
+        if (core in _ACRONYMS or (2 <= len(core) <= 4 and not re.search(r"[AEIOUY]", core))
+                or (re.fullmatch(r"[KW][A-Z]{2,3}", core) and core not in _KW_WORDS)):     # NFL, CBS, ESPN, station call letters
+            return w
         w = w.lower()
         return w if (i and w in _SMALL) else w[:1].upper() + w[1:]
     return " ".join(word(i, w) for i, w in enumerate(t.split(" ")))
@@ -326,12 +352,97 @@ def build_m3u(channels):
 
 
 # ---------------------------------------------------------------------------
+# Other markets: their local stations, filed under More Cities
+# ---------------------------------------------------------------------------
+
+def _feed_strict(api, dma, market):
+    """The feed for exactly this market (no fallback), or {}."""
+    r = get(f"{api}/live/epg/US/website", tries=2, params={"dma": dma, "market": market})
+    if not r:
+        return {}
+    try:
+        chans = r.json().get("channels") or []
+    except ValueError:
+        return {}
+    return {c["_id"]: c for c in chans
+            if c.get("_id") and (c.get("subscription_access") or {}).get("unlocked") is not False}
+
+
+def _find(obj, want):
+    """First value whose key matches `want` (a regex), anywhere in a JSON reply."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if re.fullmatch(want, k, re.I) and isinstance(v, (str, int)) and str(v).strip():
+                return str(v)
+        obj = list(obj.values())
+    if isinstance(obj, list):
+        for v in obj:
+            hit = _find(v, want)
+            if hit:
+                return hit
+    return None
+
+
+def _market_codes(city, state, dma):
+    """Local Now's market name for a city: from its city search if we have its key,
+    otherwise the pattern New York uses (state + city, e.g. caLosAngeles)."""
+    guess = state + re.sub(r"[^A-Za-z]", "", city.title())
+    if RC.get("city_key"):
+        r = get(CITY_SEARCH, tries=1, params={"text": city}, headers={"x-api-key": RC["city_key"]})
+        try:
+            j = r.json() if r else None
+        except ValueError:
+            j = None
+        if j:
+            return (_find(j, r"dma(code|id)?") or str(dma)), (_find(j, r"market(name|key|id)?") or guess)
+    return str(dma), guess
+
+
+def other_markets(api, home_ids, now):
+    """{feed id: channel} for local stations that only show up in other markets."""
+    try:
+        state = json.load(open(MARKETS_FILE, encoding="utf-8"))
+    except (OSError, ValueError):
+        state = {}
+    good = state.get("good") or []
+    if not state or time.gmtime(now).tm_hour == DISCOVER_HOUR_UTC:
+        print(f"Looking for local stations in {len(MARKETS)} other markets...")
+        good = []
+        for city, st, dma in MARKETS:
+            d, m = _market_codes(city, st, dma)
+            ids = set(_feed_strict(api, d, m))
+            new = ids - home_ids
+            if new:
+                good.append([city, d, m])
+                print(f"  {city}: {len(new)} extra stations (market {m}, DMA {d})")
+            time.sleep(0.5)
+        if not good:
+            print("  no other market added anything (Local Now may ignore the market we ask for)")
+        state = {"good": good, "checked": now}
+        with open(MARKETS_FILE, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=1)
+    extra = {}
+    for city, d, m in good:
+        for fid, c in _feed_strict(api, d, m).items():
+            if fid not in home_ids and fid not in extra:
+                c["_city"] = city
+                extra[fid] = c
+    if good:
+        print(f"Other markets: {len(extra)} extra local stations from {len(good)} markets")
+    return extra
+
+
+# ---------------------------------------------------------------------------
 
 def main():
     now = int(time.time())
     api, dma, market = open_session()
     feed = fetch_feed(api, dma, market)
     print(f"Feed: {len(feed)} free channels")
+    try:
+        feed.update(other_markets(api, set(feed), now))
+    except Exception as e:                                     # a bonus; never block the main feed
+        print(f"Other markets skipped: {e}")
     aps = apsattv_channels()
     try:
         links = json.load(open(LINKS_FILE, encoding="utf-8"))
@@ -357,9 +468,12 @@ def main():
         src[how] += 1
         name = tidy(c.get("name")) or cid
         grp = group_of(c)
+        if c.get("_city") and grp == "My City":                # another market's locals
+            grp = CITY_GROUP
         channels[cid] = {"name": name, "logo": c.get("logo") or (aps.get(cid) or {}).get("logo", ""),
                          "group": grp, "url": url}
-        progs = [x for x in (programme(cid, p, grp) for p in c.get("program") or []) if x is not None]
+        cat = "News" if grp in NEWS_GROUPS else grp            # city/local channels: a real genre
+        progs = [x for x in (programme(cid, p, cat) for p in c.get("program") or []) if x is not None]
         if progs:
             new_guide[cid] = progs
     cities = 0
