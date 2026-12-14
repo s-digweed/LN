@@ -28,7 +28,7 @@ jobs:
         run: |
           git config user.name "github-actions"
           git config user.email "actions@github.com"
-          git add ln.m3u ln_epg.xml.gz ln_links.json
+          git add ln.m3u ln_epg.xml.gz ln_links.json ln_markets.json
           git commit -m "LN update" || echo "No changes"
           git pull --rebase origin main || git rebase --abort
           git push
