@@ -433,6 +433,30 @@ def other_markets(api, home_ids, now):
 
 
 # ---------------------------------------------------------------------------
+# Status page (status.json for PlexTV's status.html, Local Now tab)
+# ---------------------------------------------------------------------------
+
+def write_status(channels, guide, src):
+    try:
+        from status_page import update_status, epg_stats
+    except ImportError:
+        print("status_page.py missing - status page skipped"); return
+    rows = [{"id": cid, "name": ch["name"], "logo": ch.get("logo") or "", "group": ch["group"],
+             "status": "free", "detail": "" if cid in guide else "No listings this run"}
+            for cid, ch in channels.items()]
+    iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    notes = [f"{len(channels):,} channels: {src['own']:,} with Local Now's own links"
+             + (f", {src['apsattv']} via apsattv" if src["apsattv"] else "")
+             + (f", {src['last run']} kept from the last run" if src["last run"] else ""),
+             f"{len(guide):,} channels with listings (rolling guide, refreshed hourly)",
+             "Some channels need a US VPN, some don't"]
+    health = {"repo": "s-digweed/LN", "every_h": 1, "m3u_updated": iso, "epg_updated": iso, "notes": notes}
+    health.update(epg_stats(EPG_FILE))
+    update_status("Local Now", {"us": {"name": "United States", "channels": rows}},
+                  "status.json", "status_state.json", health=health)
+
+
+# ---------------------------------------------------------------------------
 
 def main():
     now = int(time.time())
@@ -494,6 +518,11 @@ def main():
         f.write(epg)
     with open(LINKS_FILE, "w", encoding="utf-8") as f:
         json.dump(links, f)
+
+    try:
+        write_status(channels, guide, src)
+    except Exception as e:                                     # the playlist matters more
+        print(f"status page skipped: {e}")
 
     ahead = [max(ts_of(p.get("stop")) for p in g) - now for g in guide.values()]
     print(f"Links: {src['own']} own, {src['apsattv']} from apsattv, {src['last run']} from the last run, "
